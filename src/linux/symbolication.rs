@@ -252,6 +252,9 @@ impl SymbolData {
 
         let mut symbols = Vec::new();
         for sym in file.symbols() {
+            if sym.size() == 0 {
+                continue;
+            }
             if let Ok(name) = sym.name() {
                 symbols.push((sym.address(), sym.size(), name.to_string()));
             }
@@ -260,6 +263,9 @@ impl SymbolData {
 
         let mut dynamic_symbols = Vec::new();
         for sym in file.dynamic_symbols() {
+            if sym.size() == 0 {
+                continue;
+            }
             if let Ok(name) = sym.name() {
                 dynamic_symbols.push((sym.address(), sym.size(), name.to_string()));
             }
@@ -441,5 +447,23 @@ mod tests {
 
         assert_eq!(text_function.as_deref(), Some("in_text_section"));
         assert_eq!(far_function.as_deref(), Some("in_far_section"));
+    }
+
+    #[test]
+    fn test_skip_zero_sized_symbols() {
+        let lib = compile_fixture("zero_sized_symbol", &["-shared", "-fPIC"]);
+
+        let data = std::fs::read(&lib).unwrap();
+        let file = object::File::parse(&*data).unwrap();
+        let symbol = |name: &str| file.symbols().find(|s| s.name() == Ok(name)).unwrap();
+        let label = symbol("zero_sized_label");
+        assert_eq!(label.size(), 0);
+        assert!(symbol("sized_function").size() > 0);
+
+        let symbols = SymbolData::new(lib.to_str().unwrap(), 0).unwrap();
+        let at_label = function_name(|cb| symbols.symbolicate(label.address(), false, cb));
+        let _ = std::fs::remove_file(&lib);
+
+        assert_eq!(at_label.as_deref(), Some("sized_function"));
     }
 }
