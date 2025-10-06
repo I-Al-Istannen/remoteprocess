@@ -127,6 +127,12 @@ impl Symbolicator {
                         }
                     };
 
+                    let obj_base = if elf.header.e_type == goblin::elf::header::ET_DYN {
+                        obj_base
+                    } else {
+                        0
+                    };
+
                     // the map key is the end address of this filename, which lets us do a relatively efficient range
                     // based lookup of the binary
                     self.binaries.insert(
@@ -356,5 +362,84 @@ struct BinaryInfo {
 impl BinaryInfo {
     pub fn contains(&self, addr: u64) -> bool {
         addr >= self.address && addr < (self.address + self.size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    /// Compiles `test-fixtures/<name>.c` with the system C compiler into a temporary file
+    fn compile_fixture(name: &str, args: &[&str]) -> PathBuf {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-fixtures")
+            .join(format!("{}.c", name));
+        let out = std::env::temp_dir().join(format!(
+            "remoteprocess-test-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let status = Command::new("cc")
+            .args(args)
+            .arg(&src)
+            .arg("-o")
+            .arg(&out)
+            .status()
+            .expect("failed to run cc");
+        assert!(status.success(), "failed to compile {}", src.display());
+        out
+    }
+
+    fn function_name(
+        symbolicate: impl FnOnce(&mut dyn FnMut(&StackFrame)) -> Result<(), Error>,
+    ) -> Option<String> {
+        let mut function = None;
+        symbolicate(&mut |frame| function = frame.function.clone()).unwrap();
+        function
+    }
+
+    #[test]
+    fn test_symbolicate_non_pie_executable() {
+        // Link a second executable segment at a fixed address. For non-PIE executables the
+        // symbol addresses are absolute, so no load bias must be applied for any segment.
+        let exe = compile_fixture(
+            "nonpie",
+            &[
+                "-O1",
+                "-fno-pie",
+                "-no-pie",
+                "-Wl,--section-start=far_text=0x800000",
+            ],
+        );
+        let mut child = Command::new(&exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let addrs: Vec<u64> = line
+            .split_whitespace()
+            .map(|addr| u64::from_str_radix(addr.trim_start_matches("0x"), 16).unwrap())
+            .collect();
+        assert_eq!(addrs.len(), 2, "unexpected output {:?}", line);
+
+        let symbolicator = Symbolicator::new(child.id() as Pid).unwrap();
+        let text_function = function_name(|cb| symbolicator.symbolicate(addrs[0], false, cb));
+        let far_function = function_name(|cb| symbolicator.symbolicate(addrs[1], false, cb));
+
+        // closing stdin makes the child exit
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let _ = std::fs::remove_file(&exe);
+
+        assert_eq!(text_function.as_deref(), Some("in_text_section"));
+        assert_eq!(far_function.as_deref(), Some("in_far_section"));
     }
 }
