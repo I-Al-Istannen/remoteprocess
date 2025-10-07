@@ -195,6 +195,18 @@ impl Thread {
             ))),
         }
     }
+
+    pub fn thread_name(&self) -> Result<Option<String>, Error> {
+        let mut file = File::open(format!("/proc/{}/comm", self.tid))?;
+        let mut buf = String::new();
+        file.read_to_string(&mut buf)?;
+        // remove trailing newline
+        if buf.ends_with('\n') {
+            buf.pop();
+        }
+
+        Ok(Some(buf))
+    }
 }
 
 fn get_process_tree() -> Result<HashMap<Pid, Pid>, Error> {
@@ -477,5 +489,29 @@ mod tests {
         if let Some(e) = second_err {
             panic!("seize leaked: first={:?}, second={:?}", first_err, e);
         }
+    }
+
+    #[test]
+    fn test_thread_name() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let (tid_tx, tid_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let name = std::ffi::CString::new("rp-named-thread").unwrap();
+            unsafe {
+                libc::prctl(libc::PR_SET_NAME, name.as_ptr());
+            }
+            tid_tx.send(unsafe { libc::gettid() }).unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let tid = tid_rx.recv().unwrap();
+        let name = Thread::new(tid).unwrap().thread_name().unwrap();
+        done_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(name.as_deref(), Some("rp-named-thread"));
     }
 }
