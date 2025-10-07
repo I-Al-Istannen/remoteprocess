@@ -208,6 +208,10 @@ impl Thread {
         Ok(ThreadLock::new(self.tid)?)
     }
 
+    pub fn thread_name(&self) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
+
     pub fn registers(&self) -> Result<x86_thread_state64_t, std::io::Error> {
         unsafe {
             let thread_state = x86_thread_state64_t::new();
@@ -291,4 +295,16 @@ impl PIDInfo for proc_vnodepathinfo {
 #[link(name = "proc", kind = "dylib")]
 extern "C" {
     fn proc_listchildpids(pid: pid_t, buffer: *mut c_void, buffersize: c_int) -> c_int;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_thread_name_is_not_supported() {
+        let tid = unsafe { mach::mach_init::mach_thread_self() };
+        let thread = Thread::new(tid).unwrap();
+        assert_eq!(thread.thread_name().unwrap(), None);
+    }
 }
