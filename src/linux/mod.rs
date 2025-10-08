@@ -196,6 +196,19 @@ impl Thread {
         }
     }
 
+    pub fn active_status(&self) -> Result<u8, Error> {
+        let mut file = File::open(format!("/proc/{}/stat", self.tid))?;
+        let mut buf = [0u8; 512];
+        let _ = file.read(&mut buf)?;
+        match get_active_status(&buf) {
+            Some(stat) => Ok(stat),
+            None => Err(Error::Other(format!(
+                "Failed to parse /proc/{}/stat",
+                self.tid
+            ))),
+        }
+    }
+
     pub fn thread_name(&self) -> Result<Option<String>, Error> {
         let mut file = File::open(format!("/proc/{}/comm", self.tid))?;
         let mut buf = String::new();
@@ -513,5 +526,36 @@ mod tests {
         handle.join().unwrap();
 
         assert_eq!(name.as_deref(), Some("rp-named-thread"));
+    }
+
+    #[test]
+    fn test_thread_active_status() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        // We are reading our own stat file, so we are running
+        let current = Thread::new(unsafe { libc::gettid() }).unwrap();
+        assert_eq!(current.active_status().unwrap(), b'R');
+
+        let (tid_tx, tid_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            tid_tx.send(unsafe { libc::gettid() }).unwrap();
+            let _ = done_rx.recv();
+        });
+
+        // The blocked thread should be sleeping, once it reached the `recv`
+        let blocked = Thread::new(tid_rx.recv().unwrap()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut status = blocked.active_status().unwrap();
+        while status != b'S' && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            status = blocked.active_status().unwrap();
+        }
+        done_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(status as char, 'S');
     }
 }
