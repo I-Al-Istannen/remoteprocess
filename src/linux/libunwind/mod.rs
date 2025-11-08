@@ -45,9 +45,12 @@ impl Unwinder {
     pub fn cursor(&self, thread: &crate::Thread) -> Result<Cursor> {
         unsafe {
             let upt = _UPT_create(thread.id()? as _);
+            println!("UPT create");
             let mut cursor = std::mem::MaybeUninit::uninit();
             let ret = init_remote(cursor.as_mut_ptr(), self.addr_space, upt);
+            println!("UPT init remote");
             if ret != 0 {
+                println!("UPT init remote err");
                 return Err(crate::Error::LibunwindError(Error::from(-ret)));
             }
             Ok(Cursor {
@@ -77,6 +80,7 @@ impl Cursor {
     pub unsafe fn register(&self, register: i32) -> Result<u64> {
         let mut value = 0;
         let cursor = &self.cursor as *const _ as *mut _;
+        println!("Reading register {}", register);
 
         match get_reg(cursor, register, &mut value) {
             0 => Ok(value as u64),
@@ -142,9 +146,11 @@ impl Iterator for Cursor {
         // this isn't the first frame
         if !self.initial_frame {
             unsafe {
+                println!("Stepping");
                 match step(&mut self.cursor) {
                     0 => return None,
                     err if err < 0 => {
+                        println!("  Misstepped {}", err);
                         return Some(Err(crate::Error::LibunwindError(Error::from(-err))))
                     }
                     _ => {}
