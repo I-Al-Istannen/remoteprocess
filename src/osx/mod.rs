@@ -4,6 +4,7 @@ mod utils;
 use mach;
 use std;
 use std::convert::TryInto;
+use std::time::Duration;
 
 use super::Error;
 use mach::kern_return::KERN_SUCCESS;
@@ -173,7 +174,7 @@ impl super::ProcessMemory for Process {
 }
 
 use self::mach_thread_bindings::{
-    thread_basic_info, thread_identifier_info, thread_info, THREAD_BASIC_INFO,
+    thread_basic_info, thread_identifier_info, thread_info, time_value, THREAD_BASIC_INFO,
     THREAD_IDENTIFIER_INFO, TH_FLAGS_IDLE, TH_STATE_RUNNING,
 };
 
@@ -210,6 +211,14 @@ impl Thread {
 
     pub fn thread_name(&self) -> Result<Option<String>, Error> {
         Ok(None)
+    }
+
+    /// The user and system CPU time the thread used so far
+    pub fn cpu_time(&self) -> Result<Option<Duration>, Error> {
+        let info = self.get_thread_basic_info()?;
+        let duration =
+            |time: time_value| Duration::new(time.seconds as u64, time.microseconds as u32 * 1000);
+        Ok(Some(duration(info.user_time) + duration(info.system_time)))
     }
 
     pub fn registers(&self) -> Result<x86_thread_state64_t, std::io::Error> {
@@ -306,5 +315,18 @@ mod tests {
         let tid = unsafe { mach::mach_init::mach_thread_self() };
         let thread = Thread::new(tid).unwrap();
         assert_eq!(thread.thread_name().unwrap(), None);
+    }
+
+    #[test]
+    fn test_cpu_time_grows_while_busy() {
+        let tid = unsafe { mach::mach_init::mach_thread_self() };
+        let thread = Thread::new(tid).unwrap();
+        let before = thread.cpu_time().unwrap().unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(100) {
+            std::hint::black_box(());
+        }
+        let used = thread.cpu_time().unwrap().unwrap() - before;
+        assert!(used >= Duration::from_millis(50), "used {used:?}");
     }
 }

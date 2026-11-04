@@ -280,6 +280,11 @@ impl Thread {
         Ok(None)
     }
 
+    /// The CPU time the thread used so far. Not supported on this platform yet.
+    pub fn cpu_time(&self) -> Result<Option<std::time::Duration>, Error> {
+        Ok(None)
+    }
+
     pub fn active(&self) -> Result<bool, Error> {
         // Getting whether a thread is active or not is surprisingly difficult on windows
         // we're getting the syscall the thread is doing here, and then checking against a list

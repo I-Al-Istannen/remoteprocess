@@ -136,6 +136,11 @@ impl Thread {
     pub fn thread_name(&self) -> Result<Option<String>, Error> {
         Ok(None)
     }
+
+    /// The CPU time the thread used so far. Not supported on this platform yet.
+    pub fn cpu_time(&self) -> Result<Option<std::time::Duration>, Error> {
+        Ok(None)
+    }
 }
 
 impl ProcessMemory for Process {

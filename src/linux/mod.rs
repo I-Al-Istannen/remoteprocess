@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::AsFd;
+use std::time::Duration;
 
 use super::Error;
 
@@ -220,6 +221,37 @@ impl Thread {
 
         Ok(Some(buf))
     }
+
+    /// The user and system CPU time the thread used so far
+    pub fn cpu_time(&self) -> Result<Option<Duration>, Error> {
+        // `/proc/<tid>/stat` has the times of the whole process, even for threads other than the
+        // main thread
+        let path = format!("/proc/{}/task/{}/stat", self.tid, self.tid);
+        let stat = std::fs::read_to_string(&path)?;
+        let ticks =
+            get_cpu_ticks(&stat).ok_or_else(|| Error::Other(format!("Failed to parse {path}")))?;
+        let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if ticks_per_second <= 0 {
+            return Err(Error::IOError(std::io::Error::last_os_error()));
+        }
+        Ok(Some(Duration::from_nanos(
+            ticks * 1_000_000_000 / ticks_per_second as u64,
+        )))
+    }
+}
+
+/// Parses the user and system CPU time in clock ticks from a `/proc/<tid>/stat` file
+fn get_cpu_ticks(stat: &str) -> Option<u64> {
+    // The name in the second field may contain spaces and parentheses, so we split after it. The
+    // first field after it is the third one.
+    let fields = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let utime = fields.get(14 - 3)?.parse::<u64>().ok()?;
+    let stime = fields.get(15 - 3)?.parse::<u64>().ok()?;
+    Some(utime + stime)
 }
 
 fn get_process_tree() -> Result<HashMap<Pid, Pid>, Error> {
@@ -395,6 +427,45 @@ fn get_ppid_status(stat: &[u8]) -> Option<Pid> {
 mod tests {
     use super::*;
     use mark_flaky_tests::flaky;
+
+    #[test]
+    fn test_parse_cpu_ticks() {
+        let stat = "42 (a) b) S 1 42 42 0 -1 4194560 3000 0 0 0 250 30 0 0 20 0 4 0 100 0 0";
+        assert_eq!(get_cpu_ticks(stat), Some(280));
+        assert_eq!(get_cpu_ticks("42 (a) S 1"), None);
+    }
+
+    #[test]
+    fn test_cpu_time_grows_while_busy() {
+        let thread = Thread::new(unsafe { libc::gettid() }).unwrap();
+        let before = thread.cpu_time().unwrap().unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(200) {
+            std::hint::black_box(());
+        }
+        let used = thread.cpu_time().unwrap().unwrap() - before;
+        assert!(used >= Duration::from_millis(100), "used {used:?}");
+    }
+
+    #[test]
+    fn test_cpu_time_is_per_thread() {
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let idle = std::thread::spawn(move || {
+            tid_tx.send(unsafe { libc::gettid() }).unwrap();
+            let _ = stop_rx.recv();
+        });
+        let thread = Thread::new(tid_rx.recv().unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(200) {
+            std::hint::black_box(());
+        }
+        let used = thread.cpu_time().unwrap().unwrap();
+        stop_tx.send(()).unwrap();
+        idle.join().unwrap();
+
+        assert!(used < Duration::from_millis(50), "used {used:?}");
+    }
 
     #[test]
     fn test_parse_active_stat() {
