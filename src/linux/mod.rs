@@ -172,7 +172,7 @@ impl Thread {
     }
 
     pub fn lock(&self) -> Result<ThreadLock, Error> {
-        ThreadLock::new(self.tid)
+        ThreadLock::new(self.tid, is_thread_group_leader(self.tid))
     }
 
     pub fn id(&self) -> Result<Tid, Error> {
@@ -282,10 +282,38 @@ pub struct Lock {
 
 pub struct ThreadLock {
     tid: nix::unistd::Pid,
+    /// Whether the thread is the main thread of its process
+    leader: bool,
+}
+
+/// Whether `tid` is the main thread of its process. Dead threads are not.
+fn is_thread_group_leader(tid: nix::unistd::Pid) -> bool {
+    std::fs::read_to_string(format!("/proc/{tid}/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Tgid:"))
+                .and_then(|tgid| tgid.trim().parse::<i32>().ok())
+        })
+        == Some(tid.as_raw())
+}
+
+/// Reaps a thread that died while we had it seized, as it stays a zombie until we do. Our own
+/// child is the exception: its exit status belongs to whoever spawned it, e.g. `Child::wait`,
+/// and would be lost if we took it.
+fn reap_dead_thread(tid: nix::unistd::Pid, leader: bool) {
+    if leader && get_parent_pid(tid.as_raw()).ok() == Some(std::process::id() as Pid) {
+        return;
+    }
+    let _ = wait::waitpid(
+        tid,
+        Some(wait::WaitPidFlag::WNOHANG | wait::WaitPidFlag::__WALL),
+    );
 }
 
 impl ThreadLock {
-    fn new(tid: nix::unistd::Pid) -> Result<Self, Error> {
+    fn new(tid: nix::unistd::Pid, leader: bool) -> Result<Self, Error> {
         // This attaches to the process w/o pausing it.
         ptrace::seize(
             tid,
@@ -298,7 +326,7 @@ impl ThreadLock {
         // the tracee will remain seized until this process exits. Construct
         // the ThreadLock value now so Drop handles cleanup on any `?`
         // propagation below. See Drop for ThreadLock for the detach impl.
-        let lock = Self { tid };
+        let lock = Self { tid, leader };
 
         // Pause the process using `interrupt`.  Unlike `attach`, this doesn't
         // use `SIGSTOP` or cause execve to send a `SIGTRAP` and so avoids races
@@ -306,11 +334,16 @@ impl ThreadLock {
         // on return and Drop runs detach.
         ptrace::interrupt(tid).map_err(Error::NixError)?;
 
-        // Verify that the thread has stopped.
+        // Verify that the thread has stopped. We only look at the status here and do not consume
+        // it with `WNOWAIT`: for the main thread of our own child, consuming an exit would take
+        // the exit status away from whoever waits for that child.
         loop {
-            match wait::waitpid(
-                tid,
-                Some(wait::WaitPidFlag::WSTOPPED | wait::WaitPidFlag::__WALL),
+            match wait::waitid(
+                wait::Id::Pid(tid),
+                wait::WaitPidFlag::WSTOPPED
+                    | wait::WaitPidFlag::WEXITED
+                    | wait::WaitPidFlag::WNOWAIT
+                    | wait::WaitPidFlag::__WALL,
             )? {
                 // We only really expect to see a `PTRACE_EVENT_STOP`.
                 wait::WaitStatus::PtraceEvent(
@@ -324,7 +357,10 @@ impl ThreadLock {
                 }
                 // However, experimentally, it appears we see an exit status when
                 // a process is dying.
-                wait::WaitStatus::Exited(_, _) => break,
+                wait::WaitStatus::Exited(_, _) | wait::WaitStatus::Signaled(..) => {
+                    reap_dead_thread(tid, leader);
+                    break;
+                }
                 // Just re-injecting other signals that aren't ours.
                 wait::WaitStatus::Stopped(_, sig) => {
                     info!("reinjecting non-SIGSTOP signal {} to {}", sig, tid);
@@ -347,10 +383,66 @@ impl ThreadLock {
 
 impl Drop for ThreadLock {
     fn drop(&mut self) {
-        if let Err(e) = ptrace::detach(self.tid, None) {
-            warn!("Failed to detach from thread {} : {}", self.tid, e);
+        match ptrace::detach(self.tid, None) {
+            Ok(()) => debug!("detached from thread {}", self.tid),
+            // The thread was woken by a SIGKILL from an `exit_group` while we held it. It is not
+            // in a ptrace-stop at this moment, so we can not detach it, but it is about to stop
+            // at PTRACE_EVENT_EXIT (we seized it with PTRACE_O_TRACEEXIT). It stays there until
+            // we let it go, which keeps the whole process from being reaped.
+            Err(nix::errno::Errno::ESRCH) => release_exiting_thread(self.tid, self.leader),
+            Err(e) => warn!("Failed to detach from thread {} : {}", self.tid, e),
         }
-        debug!("detached from thread {}", self.tid);
+    }
+}
+
+/// Lets a thread that is exiting while we have it seized finish exiting.
+fn release_exiting_thread(tid: nix::unistd::Pid, leader: bool) {
+    const TIMEOUT: Duration = Duration::from_millis(500);
+    let start = std::time::Instant::now();
+    loop {
+        // Only look for stops. Asking for exits as well could reap the thread group leader, which
+        // is the child of whoever profiles it, and take away its exit status from them.
+        match wait::waitid(
+            wait::Id::Pid(tid),
+            wait::WaitPidFlag::WSTOPPED
+                | wait::WaitPidFlag::WNOHANG
+                | wait::WaitPidFlag::WNOWAIT
+                | wait::WaitPidFlag::__WALL,
+        ) {
+            Ok(wait::WaitStatus::StillAlive) => {}
+            // It reached a ptrace-stop, e.g. PTRACE_EVENT_EXIT. Releasing it now should work.
+            Ok(status) => {
+                debug!("thread {tid} stopped with {status:?} after a failed detach");
+                match ptrace::detach(tid, None) {
+                    Ok(()) => info!("detached from exiting thread {tid} on the second try"),
+                    Err(e) => {
+                        warn!("Failed to detach from exiting thread {tid} on the second try: {e}")
+                    }
+                }
+                return;
+            }
+            // It is not our tracee anymore
+            Err(nix::errno::Errno::ECHILD) => return,
+            Err(e) => {
+                warn!("Failed to wait for exiting thread {tid}: {e}");
+                return;
+            }
+        }
+        // A thread that is dead already will never stop
+        let dead = match std::fs::read(format!("/proc/{tid}/stat")) {
+            Ok(stat) => matches!(get_active_status(&stat), Some(b'Z' | b'X')),
+            Err(_) => true,
+        };
+        if dead {
+            info!("thread {tid} was already gone when detaching");
+            reap_dead_thread(tid, leader);
+            return;
+        }
+        if start.elapsed() > TIMEOUT {
+            warn!("Thread {tid} did not stop after a failed detach, it might stay stuck");
+            return;
+        }
+        std::thread::sleep(Duration::from_micros(200));
     }
 }
 
@@ -547,7 +639,7 @@ mod tests {
 
         let mut first_err = None;
         for _ in 0..5000 {
-            if let Err(e) = ThreadLock::new(child_pid) {
+            if let Err(e) = ThreadLock::new(child_pid, true) {
                 first_err = Some(e);
                 break;
             }
@@ -560,7 +652,7 @@ mod tests {
 
         let first_err = first_err.expect("EINTR race did not fire in 5000 attempts");
 
-        let second_err = match ThreadLock::new(child_pid) {
+        let second_err = match ThreadLock::new(child_pid, true) {
             Ok(lock) => {
                 drop(lock);
                 None
@@ -572,6 +664,92 @@ mod tests {
 
         if let Some(e) = second_err {
             panic!("seize leaked: first={:?}, second={:?}", first_err, e);
+        }
+    }
+
+    /// Whether the process is a zombie or gone, i.e. all that is left is for its parent to reap it
+    fn is_dead(pid: libc::pid_t) -> bool {
+        match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => matches!(get_active_status(&stat), Some(b'Z' | b'X')),
+            Err(_) => true,
+        }
+    }
+
+    /// Locks a process with many threads over and over until it exits on its own, like a profiler
+    /// that samples it every few milliseconds. The process then dies while some of its threads
+    /// are being locked or released.
+    ///
+    /// The race is narrow, so this needs a few hundred rounds to fire reliably without the fixes.
+    #[test]
+    fn test_lock_while_process_exits() {
+        use std::time::Duration;
+
+        // Without the fixes, locking can block forever as well
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            lock_while_process_exits();
+            let _ = done_tx.send(());
+        });
+        match done_rx.recv_timeout(Duration::from_secs(120)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("locking got stuck"),
+            // The panic message of the worker is already printed
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("see above"),
+        }
+    }
+
+    fn lock_while_process_exits() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const THREADS: usize = 16;
+        let script = format!(
+            "import threading, time\n\
+             for _ in range({THREADS}): threading.Thread(target=time.sleep, args=(60,), daemon=True).start()\n\
+             time.sleep(0.02)"
+        );
+        if Command::new("python3")
+            .arg("-V")
+            .stdout(Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("python3 is not available, skipping");
+            return;
+        }
+
+        for round in 0..400 {
+            let mut child = Command::new("python3")
+                .args(["-c", &script])
+                .spawn()
+                .unwrap();
+            let pid = child.id() as libc::pid_t;
+            let process = Process::new(pid).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !is_dead(pid) {
+                assert!(Instant::now() < deadline, "process did not exit");
+                let _ = process.lock();
+            }
+
+            // The process is dead, so this must not take long. If it does, some of its threads
+            // are still held by us.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    // We took the exit status away from the parent, which is us
+                    Err(e) => panic!("round {round}: exit status was taken: {e}"),
+                    Ok(None) if Instant::now() > deadline => {
+                        let tasks = format!("/proc/{pid}/task");
+                        let left = std::fs::read_dir(&tasks).map_or(0, |d| d.count());
+                        let _ = child.kill();
+                        panic!("round {round}: process is stuck with {left} threads left");
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            };
+            assert!(status.success(), "round {round}: {status:?}");
         }
     }
 
