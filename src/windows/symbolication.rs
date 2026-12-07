@@ -68,6 +68,7 @@ impl Symbolicator {
             line,
             module,
             addr,
+            module_addr: None,
         });
         Ok(())
     }

@@ -144,6 +144,20 @@ impl From<libunwind::Error> for Error {
     }
 }
 
+/// Runs a test that sometimes fails for reasons outside its control up to 3 times, and passes if
+/// any of the runs passes.
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
+fn retry_flaky(test: fn()) {
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..ATTEMPTS {
+        if std::panic::catch_unwind(test).is_ok() {
+            return;
+        }
+        eprintln!("Attempt {attempt} of {ATTEMPTS} of a flaky test failed, retrying");
+    }
+    test();
+}
+
 #[derive(Debug, Clone)]
 pub struct StackFrame {
     pub line: Option<u64>,
@@ -151,6 +165,10 @@ pub struct StackFrame {
     pub function: Option<String>,
     pub module: String,
     pub addr: u64,
+    /// The address in the module as its headers and debug info number it, independent of where
+    /// the module was loaded. Lets frames be symbolicated later, e.g. with debug info that is not
+    /// on this machine. Only known on Linux.
+    pub module_addr: Option<u64>,
 }
 
 impl std::fmt::Display for StackFrame {

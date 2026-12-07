@@ -518,7 +518,6 @@ fn get_ppid_status(stat: &[u8]) -> Option<Pid> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mark_flaky_tests::flaky;
 
     #[test]
     fn test_parse_cpu_ticks() {
@@ -602,8 +601,12 @@ mod tests {
 
     /// Regression test for #117: a seize leak when waitpid in ThreadLock::new
     /// returns EINTR before the lock is constructed.
-    #[flaky]
+    #[test]
     fn test_threadlock_leak_on_waitpid_eintr() {
+        crate::retry_flaky(threadlock_leak_on_waitpid_eintr);
+    }
+
+    fn threadlock_leak_on_waitpid_eintr() {
         use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
         use nix::unistd::Pid;
         use std::process::Command;
@@ -626,19 +629,20 @@ mod tests {
         let helper = {
             let stop = stop.clone();
             thread::spawn(move || {
+                // Leave the thread time between the signals. Otherwise it can spend all its time
+                // in the signal handler, e.g. while `ThreadLock`'s drop waits for the thread to
+                // stop, and never get to return the error that stops us.
                 while !stop.load(Ordering::Relaxed) {
-                    for _ in 0..256 {
-                        unsafe {
-                            libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGUSR1);
-                        }
+                    unsafe {
+                        libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGUSR1);
                     }
-                    thread::yield_now();
+                    thread::sleep(Duration::from_micros(20));
                 }
             })
         };
 
         let mut first_err = None;
-        for _ in 0..5000 {
+        for _ in 0..20000 {
             if let Err(e) = ThreadLock::new(child_pid, true) {
                 first_err = Some(e);
                 break;
@@ -650,7 +654,7 @@ mod tests {
             sigaction(Signal::SIGUSR1, &prior).unwrap();
         }
 
-        let first_err = first_err.expect("EINTR race did not fire in 5000 attempts");
+        let first_err = first_err.expect("EINTR race did not fire in 20000 attempts");
 
         let second_err = match ThreadLock::new(child_pid, true) {
             Ok(lock) => {

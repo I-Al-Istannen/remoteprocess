@@ -188,6 +188,7 @@ impl Symbolicator {
                         function: None,
                         filename: None,
                         module: binary.filename.clone(),
+                        module_addr: Some(addr - binary.offset),
                     });
                     Ok(())
                 }
@@ -200,6 +201,7 @@ impl Symbolicator {
                 function: None,
                 filename: None,
                 module: binary.filename.clone(),
+                module_addr: None,
             });
             Ok(())
         }
@@ -292,6 +294,7 @@ impl SymbolData {
             function: None,
             addr,
             module: self.filename.clone(),
+            module_addr: Some(addr - self.offset),
         };
 
         // get the address before relocations
@@ -383,10 +386,13 @@ mod tests {
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("test-fixtures")
             .join(format!("{}.c", name));
+        // Tests run in parallel and might compile the same fixture
+        static COMPILED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let out = std::env::temp_dir().join(format!(
-            "remoteprocess-test-{}-{}",
+            "remoteprocess-test-{}-{}-{}",
             std::process::id(),
-            name
+            name,
+            COMPILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let status = Command::new("cc")
             .args(args)
@@ -465,5 +471,29 @@ mod tests {
         let _ = std::fs::remove_file(&lib);
 
         assert_eq!(at_label.as_deref(), Some("sized_function"));
+    }
+
+    #[test]
+    fn test_module_addr_is_independent_of_load_address() {
+        let lib = compile_fixture("zero_sized_symbol", &["-shared", "-fPIC"]);
+        let data = std::fs::read(&lib).unwrap();
+        let file = object::File::parse(&*data).unwrap();
+        let function = file
+            .symbols()
+            .find(|s| s.name() == Ok("sized_function"))
+            .unwrap()
+            .address();
+
+        let load_bias = 0x7f00_0000_0000;
+        let symbols = SymbolData::new(lib.to_str().unwrap(), load_bias).unwrap();
+        let mut module_addr = None;
+        symbols
+            .symbolicate(load_bias + function, false, &mut |frame| {
+                module_addr = frame.module_addr
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(&lib);
+
+        assert_eq!(module_addr, Some(function));
     }
 }
